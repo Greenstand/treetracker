@@ -210,6 +210,17 @@ step_images_api() {
   k -n images-api rollout status deploy/images-api --timeout=180s
 }
 
+step_transformer() {
+  log "bulk-pack-transformer (v1, the only service that writes public.planter)"
+  docker build -f "$K3S_DIR/bulk-pack-transformer.Dockerfile" -t bulk-pack-transformer:local \
+    "$ROOT/bulk-pack-transformer" >/tmp/up-bt-build.log 2>&1 \
+    || die "transformer image build failed (see /tmp/up-bt-build.log)"
+  load_image "bulk-pack-transformer:local"
+  k apply -f "$K3S_DIR/bulk-pack-transformer.yaml" >/dev/null
+  # The tag never changes, so apply alone is a no-op on a rebuild; force the new image in.
+  k -n bulk-pack-services rollout restart deploy/bulk-pack-transformer >/dev/null
+  k -n bulk-pack-services rollout status deploy/bulk-pack-transformer --timeout=180s
+}
 step_transformer_v2() {
   log "bulk-pack-transformer-v2"
   docker build -t bulk-pack-transformer-v2:local "$ROOT/bulk-pack-transformer-v2" >/tmp/up-btv2-build.log 2>&1 \
@@ -316,7 +327,7 @@ SQL
 run_all() {
   step_cluster; step_infra_images; step_postgres; step_migrate; step_rabbitmq
   step_gateway   # BEFORE service overlays — they ship Ambassador Mappings (need the CRDs)
-  step_field_data; step_treetracker_api; step_transformer_v2; step_processor; step_consumer
+  step_field_data; step_treetracker_api; step_transformer_v2; step_transformer; step_processor; step_consumer
   step_admin; step_images_api; step_admin_client
   log "done — full capture→verify backend up on $CONTEXT (gateway: $GATEWAY_URL)"
 }
@@ -325,6 +336,6 @@ trap stop_pf EXIT
 step_preflight
 case "${1:-all}" in
   all) run_all ;;
-  cluster|infra_images|postgres|migrate|rabbitmq|gateway|field_data|treetracker_api|images_api|transformer_v2|processor|consumer|keycloak|admin|admin_client) "step_${1}" ;;
-  *)   die "unknown step '${1}'. steps: cluster infra_images postgres migrate rabbitmq gateway field_data treetracker_api images_api transformer_v2 processor consumer keycloak admin admin_client (or 'all')" ;;
+  cluster|infra_images|postgres|migrate|rabbitmq|gateway|field_data|treetracker_api|images_api|transformer_v2|transformer|processor|consumer|keycloak|admin|admin_client) "step_${1}" ;;
+  *)   die "unknown step '${1}'. steps: cluster infra_images postgres migrate rabbitmq gateway field_data treetracker_api images_api transformer_v2 transformer processor consumer keycloak admin admin_client (or 'all')" ;;
 esac
