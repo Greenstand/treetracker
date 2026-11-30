@@ -1,0 +1,56 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: bulk-pack-transformer
+  namespace: bulk-pack-services
+  labels:
+    app: bulk-pack-transformer
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: bulk-pack-transformer
+  template:
+    metadata:
+      labels:
+        app: bulk-pack-transformer
+    spec:
+      containers:
+        - name: bulk-pack-transformer
+          image: bulk-pack-transformer:local
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 3005
+          env:
+            # public.planter lives in the treetracker database, not data_pipeline.
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: treetracker-database-connection
+                  key: db
+            - name: FIELD_DATA_URL
+              value: "http://treetracker-field-data.field-data-api/"
+            - name: USE_FIELD_DATA
+              value: "false"
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: bulk-pack-transformer
+  namespace: bulk-pack-services
+spec:
+  selector:
+    app: bulk-pack-transformer
+  ports:
+    - name: http
+      protocol: TCP
+      port: 80
+      targetPort: 3005
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: treetracker-database-connection
+  namespace: bulk-pack-services
+stringData:
+  db: "postgresql://postgres:postgres@postgres.data.svc.cluster.local:5432/treetracker"
