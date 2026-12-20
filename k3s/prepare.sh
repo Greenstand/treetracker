@@ -21,18 +21,18 @@ export PATH="/opt/homebrew/bin:$PATH"
 export SUBMODULE_BRANCH
 export ROOT
 
-# Switch each submodule to the branch used by the K3S setup.
+# Switch each submodule to the branch used by the K3S setup. Only the repos with a local
+# overlay have that branch; the others stay on their pinned commit.
 log "submodule branches"
 git -C "$ROOT" submodule sync --recursive
 git -C "$ROOT" submodule init
 git -C "$ROOT" submodule status --recursive | awk '/^-/{print $2}' | while read -r submodule_path; do
   git -C "$ROOT" submodule update --init --recursive -- "$submodule_path"
 done
-missing_file="$ROOT/.missing-submodule-branches"
 dirty_file="$ROOT/.dirty-submodule-branches"
-rm -f "$missing_file" "$dirty_file"
-trap 'rm -f "$missing_file" "$dirty_file"' EXIT
-export missing_file dirty_file
+rm -f "$dirty_file"
+trap 'rm -f "$dirty_file"' EXIT
+export dirty_file
 git -C "$ROOT" submodule foreach --recursive '
   echo "  $name -> $SUBMODULE_BRANCH"
   git ls-remote --exit-code --heads origin "$SUBMODULE_BRANCH" >/dev/null
@@ -40,8 +40,7 @@ git -C "$ROOT" submodule foreach --recursive '
   case "$ls_remote_status" in
     0) ;;
     2)
-      echo "$name" >> "$missing_file"
-      echo "  missing origin/$SUBMODULE_BRANCH"
+      echo "  no origin/$SUBMODULE_BRANCH, keeping the pinned commit"
       exit 0
       ;;
     *)
@@ -71,10 +70,6 @@ git -C "$ROOT" submodule foreach --recursive '
 if [ -s "$dirty_file" ]; then
   dirty_submodule_branches="$(cat "$dirty_file")"
   die "could not switch submodule(s) to $SUBMODULE_BRANCH: ${dirty_submodule_branches//$'\n'/, }"
-fi
-if [ -s "$missing_file" ]; then
-  missing_submodule_branches="$(cat "$missing_file")"
-  die "missing origin/$SUBMODULE_BRANCH branch in submodule(s): ${missing_submodule_branches//$'\n'/, }"
 fi
 
 # ── 1. Host tools (Homebrew) ────────────────────────────────────────────────
