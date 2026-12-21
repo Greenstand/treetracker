@@ -313,6 +313,61 @@ SQL
   info "seeded admin user '$user' (super role)"
 }
 
+# Airflow — NOT part of `all` (7 pods, about 3Gi of memory): run `./k3s/up.sh airflow` once the stack is up
+# (it needs the cluster, Postgres and the gateway). Same Helm chart and settings as dev/prod: they come from
+# treetracker-infrastructure/airflow, where the Ansible playbook installs this chart. The local parts
+# (Helm values, plain Secrets, DB setup) live in that repo on branch `k3s`, in airflow/local/.
+AIRFLOW_DIR="$ROOT/treetracker-infrastructure/airflow"
+AIRFLOW_CHART_VER="${AIRFLOW_CHART_VER:-8.5.2}"
+AIRFLOW_IMAGE="apache/airflow:2.1.2-python3.8"
+# That tag is a manifest list holding linux/amd64 only. An arm64 node finds no entry for itself in such a list, but it
+# runs a plain amd64 image under emulation (postgis here is one). So the step fetches the amd64 image itself — the
+# list's linux/amd64 entry, by digest — and gives it the tag before loading it.
+AIRFLOW_IMAGE_AMD64="apache/airflow@sha256:71c2e1eeabbc918e36d11a8e45779e49f276733fc55ba4a5234bde145bfeb370"
+step_airflow() {
+  log "airflow (helm chart $AIRFLOW_CHART_VER → $GATEWAY_URL/airflow/)"
+  command -v helm >/dev/null 2>&1 || die "helm missing — run ./k3s/prepare.sh"
+  [ -f "$AIRFLOW_DIR/local/values.yaml" ] \
+    || die "missing $AIRFLOW_DIR/local — switch treetracker-infrastructure to branch k3s (./k3s/prepare.sh does it)"
+  k get crd mappings.getambassador.io >/dev/null 2>&1 || die "gateway missing — run ./k3s/up.sh gateway first"
+  local img i
+  if ! docker image inspect "$AIRFLOW_IMAGE_AMD64" >/dev/null 2>&1; then
+    for i in $(seq 1 10); do
+      docker pull --platform linux/amd64 "$AIRFLOW_IMAGE_AMD64" >/dev/null 2>&1 && break
+      [ "$i" = 10 ] && die "docker pull $AIRFLOW_IMAGE_AMD64 failed — run ./k3s/prepare.sh (proxy)"
+      info "pull $AIRFLOW_IMAGE: retry $i"; sleep 5
+    done
+  fi
+  docker tag "$AIRFLOW_IMAGE_AMD64" "$AIRFLOW_IMAGE"
+  for img in "$AIRFLOW_IMAGE" k8s.gcr.io/git-sync/git-sync:v3.2.2 bitnamilegacy/redis:5.0.14; do
+    ensure_image "$img"
+  done
+  # Same DB layout as dev/prod: schema `airflow` + role `s_airflow` in the treetracker DB.
+  wait_pg_ready
+  psql_admin -d treetracker -v ON_ERROR_STOP=1 >/dev/null <"$AIRFLOW_DIR/local/database.sql" \
+    || die "airflow database setup failed"
+  k apply -f "$AIRFLOW_DIR/namespace.yaml" >/dev/null
+  k apply -f "$AIRFLOW_DIR/local/secrets.yaml" >/dev/null   # plain Secrets in place of the SealedSecrets
+  helm --kube-context "$CONTEXT" repo add airflow-stable https://airflow-helm.github.io/charts >/dev/null 2>&1 || true
+  helm --kube-context "$CONTEXT" repo update airflow-stable >/dev/null 2>&1 || true
+  helm --kube-context "$CONTEXT" upgrade --install airflow airflow-stable/airflow \
+    --version "$AIRFLOW_CHART_VER" -n airflow -f "$AIRFLOW_DIR/local/values.yaml" --wait --timeout 15m \
+    >/tmp/up-airflow.log 2>&1 || die "airflow helm install failed (see /tmp/up-airflow.log)"
+  k apply -f "$AIRFLOW_DIR/roles/airflow/files/panel-mapping.yaml" >/dev/null   # the dev/prod Mapping: /airflow/
+  if [ "$ENV" = local ]; then check_airflow_gateway; fi
+}
+airflow_healthy() {   # web server reached through the gateway AND scheduler heartbeating
+  local body
+  body=$(curl -s -m 5 "$GATEWAY_URL/airflow/health" 2>/dev/null | tr -d ' \n\r' || true)
+  [[ "$body" == *'"metadatabase":{"status":"healthy"'* && "$body" == *'"scheduler":{"status":"healthy"'* ]]
+}
+check_airflow_gateway() {
+  local i
+  for i in $(seq 1 60); do airflow_healthy && break; sleep 5; done
+  airflow_healthy || die "airflow not healthy at $GATEWAY_URL/airflow/health (kubectl --context $CONTEXT -n airflow get pods)"
+  info "AIRFLOW_URL=$GATEWAY_URL/airflow/  (users: admin, user, viewer — local passwords in airflow/local/secrets.yaml)"
+}
+
 run_all() {
   step_cluster; step_infra_images; step_postgres; step_migrate; step_rabbitmq
   step_gateway   # BEFORE service overlays — they ship Ambassador Mappings (need the CRDs)
@@ -325,6 +380,6 @@ trap stop_pf EXIT
 step_preflight
 case "${1:-all}" in
   all) run_all ;;
-  cluster|infra_images|postgres|migrate|rabbitmq|gateway|field_data|treetracker_api|images_api|transformer_v2|processor|consumer|keycloak|admin|admin_client) "step_${1}" ;;
-  *)   die "unknown step '${1}'. steps: cluster infra_images postgres migrate rabbitmq gateway field_data treetracker_api images_api transformer_v2 processor consumer keycloak admin admin_client (or 'all')" ;;
+  cluster|infra_images|postgres|migrate|rabbitmq|gateway|field_data|treetracker_api|images_api|transformer_v2|processor|consumer|keycloak|admin|admin_client|airflow) "step_${1}" ;;
+  *)   die "unknown step '${1}'. steps: cluster infra_images postgres migrate rabbitmq gateway field_data treetracker_api images_api transformer_v2 processor consumer keycloak admin admin_client airflow (or 'all')" ;;
 esac
