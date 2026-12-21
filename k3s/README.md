@@ -171,6 +171,29 @@ Mapping. `up.sh step_gateway` installs Emissary (CRDs + helm) and a `Listener` +
 (`k3s/emissary.yaml`) **before** the service overlays (which now keep their Mappings). No per-service
 port-forward, no nginx reverse-proxy (admin-client nginx serves static only); single origin ⇒ no CORS.
 
+## Airflow (on request)
+`./k3s/up.sh airflow` installs the same Airflow as dev/prod: Helm chart `airflow-stable/airflow` 8.5.2 with
+the settings of `treetracker-infrastructure/airflow` (the Ansible playbook). It is **not part of
+`./k3s/up.sh`** (7 pods, about 3Gi of memory): run it once the stack is up — it needs the cluster, Postgres
+and the gateway.
+- **Local files** live in the infra repo on branch `k3s`, in `airflow/local/`: `values.yaml` (the playbook's
+  Helm values, minus DO node-affinity, resources and pgbouncer), `secrets.yaml` (plain Secrets in place of the
+  SealedSecrets), `database.sql` (schema `airflow` + role `s_airflow` in the `treetracker` DB — the dev/prod
+  layout).
+- **Database:** the Postgres of the stack, reached directly. `pgbouncer` (in front of the database on
+  dev/prod) is off: the one of this chart (1.15, `auth_type = md5`) cannot log in to the local Postgres 15,
+  which asks for SCRAM passwords.
+- **UI:** http://localhost:8088/airflow/ — keep the last `/` (the Mapping prefix is `/airflow/`). Users
+  `admin`, `user`, `viewer`; local passwords in `airflow/local/secrets.yaml`.
+- **Image:** the tag `apache/airflow:2.1.2-python3.8` is a list with linux/amd64 only, which an arm64 node
+  cannot use. The step loads the amd64 image itself (by digest) under that tag, so an arm64 node runs it
+  under emulation, like `postgis`.
+- **DAGs:** git-sync of `treetracker-airflow-dags`, branch `main`. Connections and Variables are not set
+  locally.
+- **Network:** at start the pods fetch the DAG repo from GitHub and one pip package from PyPI, as on
+  dev/prod.
+- **Health:** `curl http://localhost:8088/airflow/health`
+
 ## Status
 **Done — full capture→verify stack, `apps/e2e` `03_capture_setup` passes 19/19** (via the Ambassador
 gateway, and after a from-scratch `down.sh`→`up.sh` rebuild). Cluster, Postgres (+ `treetracker`,
