@@ -16,6 +16,7 @@
 | Unit of deployment | **Each service and each platform component = one Helm release**, with history and rollback |
 | Our own services | The service repos' Kustomize overlays are **used as-is**: fetched at the version tag, wrapped with the umbrella's global components, and installed by Helmfile as a chart (chartify) |
 | Third-party components | Native Helm charts (Traefik, cert-manager, sealed-secrets, Keycloak (keycloakx), Grafana Alloy) |
+| Static sites (S3 + CloudFront) | Also Helmfile releases: a tiny **anchor chart** records the version, and a Helmfile **`postsync` hook** on the CI runner syncs the release bundle to S3 and invalidates CloudFront, using **GitHub OIDC** (no long-lived AWS keys). In local / CI / previews they run as nginx containers instead (chapter 19) |
 | Where versions come from | semantic-release in each service repo produces versions (tag `vX.Y.Z` = image `X.Y.Z`); the umbrella's `environments/<env>.yaml` records which version each environment runs |
 | Releasing | dev: the service-CI bot bumps the version and it deploys automatically. prod: **promote PR** (diff preview + integration tests + maintainer review), deployed on merge |
 | Combination testing | **Changeset PR**: dev baseline + any few services swapped to a PR or branch build → ephemeral CI cluster / local / dev preview → e2e or manual testing → the same PR turns into a release PR |
@@ -513,6 +514,7 @@ If "update on save" is wanted later, add Tilt (reads Kustomize, builds and swaps
 | Secrets | Service secrets are SealedSecrets in the service repos; local and previews use test credentials; no plaintext in the umbrella repo |
 | Public repo | Publishing business-service versions is low risk. ⚠️ Platform component versions would also be public (decision 3 in chapter 17) |
 | Default local credentials | Confirm the default local admin password in `k3s/up.sh` is not used by any real environment |
+| AWS access for static sites | GitHub OIDC → one IAM role per environment, allowed only to write the listed buckets and invalidate the listed CloudFront distributions; replaces the long-lived personal AWS keys used by today's frontend deploy workflows (chapter 19) |
 
 ---
 
@@ -523,7 +525,8 @@ If "update on save" is wanted later, add Tilt (reads Kustomize, builds and swaps
 - [ ] Point the `treetracker-wallet-app` submodule at the Greenstand org;
 - [ ] Move service CI to the org-level reusable workflow: PRs push `sha-` images to GHCR, main cuts releases;
 - [ ] Find the new publishing location of the sealed-secrets chart;
-- [ ] Confirm nobody uses the `k8s-wait-for` RBAC in the three services.
+- [ ] Confirm nobody uses the `k8s-wait-for` RBAC in the three services;
+- [ ] Static sites: frontend CI attaches per-environment bundles to each GitHub Release and publishes an nginx image; create the OIDC IAM roles for the frontend buckets (chapter 19).
 
 ### Phase 1: local (about 1 week)
 - [ ] Create `catalog/`, `environments/local.yaml`, `components/`, `helmfile.yaml.gotmpl`, `materialize.sh`;
@@ -567,6 +570,7 @@ Promote gate (integration tests + green nightly Android e2e + review), nightly d
 4. **When to switch gateways**: how long phase A (Emissary) lasts; whether Traefik + HTTPRoutes go straight onto the new dev, or are validated locally first.
 5. **The multiple variants of wallet-api, web-map-client and tile-server**: which to keep; converge during the S1 cleanup.
 6. **Preview environments**: whether they are needed (or the ephemeral CI cluster is enough); whether to upgrade the dev machine to 16 GB to support them.
+7. **Static sites**: when to move the frontends to runtime config ("build once, deploy anywhere"); whether to use versioned S3 prefixes + CloudFront origin path for instant switch/rollback (chapter 19).
 
 ---
 
@@ -586,6 +590,96 @@ Promote gate (integration tests + green nightly Android e2e + review), nightly d
 | Familiarity | Widely known | Few people know kapp |
 
 **Shared parts** (needed whichever plan is chosen): the catalog and environment version files, the global Kustomize components, materialize (fetch config + generate wrappers), changeset PRs, CI workflows, local development, security and migration steps. So **the shared parts can be built first**, and the final layer (Helmfile or kapp) can be decided during the phase-1 proof of concept.
+
+---
+
+## 19. Non-Kubernetes apps: static sites and mobile
+
+### 19.1 Current state (example: treetracker-admin-client) [verified]
+- Create React App; config (API URLs etc.) is **baked in at build time** from `.env.<env>` files, so each environment needs its own build.
+- Deploy = `aws s3 sync build s3://<bucket> --delete` + CloudFront invalidation of `/*`.
+- **Channel × environment**: master, freetown, beta and alpha × dev and prod = 8 bucket/distribution pairs, looked up from GitHub secret names.
+- Pushing to a release branch cuts a release and auto-deploys dev; prod is a manual workflow that **rebuilds from the tag at deploy time**.
+- Uses long-lived personal AWS access keys.
+- Other static sites exist too (wallet frontends, other admin variants), all on CloudFront.
+
+### 19.2 App types in the catalog
+The umbrella stays the single record of versions for **every** deployable; the catalog marks each app's type, and each type has its own deployer:
+
+| Type | Examples | Deployer |
+|---|---|---|
+| `k8s` | treetracker-api, field-data, … | Helmfile release (chapters 7–9) |
+| `static` | admin-client (one catalog entry per channel), wallet frontends | Helmfile release = anchor chart + `postsync` hook (19.4) |
+| `mobile` | Android app | **Version recorded only**, used to pick the APK for integration/e2e tests; publishing stays with the app stores |
+
+```yaml
+# catalog/services.yaml
+catalog:
+  admin-client:
+    type: static
+    repo: Greenstand/treetracker-admin-client
+    artifact: admin-client-{version}-{buildEnv}.tgz      # attached to the GitHub Release
+    targets:
+      dev:  { buildEnv: dev,  bucket: <dev bucket>,  distribution: <dev distribution id> }
+      prod: { buildEnv: prod, bucket: <prod bucket>, distribution: <prod distribution id> }
+    localImage: greenstand/treetracker-admin-client       # nginx image for local / CI / previews
+  admin-client-freetown:
+    type: static
+    repo: Greenstand/treetracker-admin-client
+    # … same shape, freetown buckets/distributions
+```
+```yaml
+# versions/prod.yaml — static apps sit next to the services
+services:
+  treetracker-api:       { version: 1.34.1 }
+  admin-client:          { version: 1.108.0 }
+  admin-client-freetown: { version: 1.20.1-freetown.1 }
+```
+
+### 19.3 Build model
+| Option | How | Status |
+|---|---|---|
+| A. Rebuild at deploy (today) | Deploy workflow rebuilds from the tag | Replaced: what ships may differ from what was tested |
+| **B. Build all environments at release** | Frontend CI builds `…-dev.tgz`, `…-prod.tgz`, … once per release and attaches them to the GitHub Release; deploys only download and sync. **No app code change** | **Phase 0** |
+| C. Build once + runtime config | The app loads `/config.json` (or `window.__ENV`) at startup; the deploy writes it per environment. One bundle for every environment, ideal for previews and changesets | Long-term (needs a small app change) |
+
+The frontend CI also publishes an nginx image of the build, used in local / CI / previews.
+
+### 19.4 Deploying with Helmfile + a `postsync` hook
+In the `dev` and `prod` profiles, each static app is a release built from a tiny **anchor chart** (one ConfigMap holding the app name and version) plus a Helmfile hook that runs **on the CI runner**:
+```yaml
+# helmfile.yaml.gotmpl (generated only for profiles whose static target is S3)
+  - name: admin-client
+    namespace: static-sites
+    chart: ./charts/static-anchor
+    values: [{ app: admin-client, version: "1.108.0" }]
+    labels: { tier: static, app: admin-client }
+    needs: [treetracker-admin-api/treetracker-admin-api]   # backends it calls go first
+    hooks:
+      - events: ["postsync"]
+        showlogs: true
+        command: ./scripts/deploy-static.sh
+        args: ["admin-client", "{{ .Environment.Name }}", "1.108.0"]
+```
+- `helmfile apply` only syncs releases with a diff; the anchor ConfigMap contains the version, so **the hook runs only when the version changes**.
+- `scripts/deploy-static.sh <app> <env> <version>`:
+  1. refuses to run outside CI or without the environment's OIDC role (so `helmfile -e local apply` on a laptop can never touch S3);
+  2. downloads `<app>-<version>-<buildEnv>.tgz` from the GitHub Release and verifies its checksum;
+  3. uploads hashed assets first (`Cache-Control: immutable`), then `index.html` last (`no-cache`), so users never get an `index.html` that references files not yet uploaded;
+  4. writes `version.json` to the bucket;
+  5. invalidates CloudFront.
+- AWS credentials come from a GitHub OIDC step in the deploy job (IAM role per environment, limited to the listed buckets and distributions).
+- In the `local`, `ci` and `preview` profiles the same catalog entry is rendered as an **nginx release** (the `localImage`, served behind the gateway at `/`), so static apps take part in local runs, changeset PRs and e2e like any other service.
+
+**Alternative considered**: a Helm hook Job inside the cluster (`post-install,post-upgrade,post-rollback`) running aws-cli. It would make `helm rollback` redeploy the frontend, but it needs long-lived AWS keys inside the cluster (DOKS has no IRSA-style pod identity) and couples frontend deploys to cluster health. Not chosen.
+
+### 19.5 Rollback and drift
+- **Rollback**: revert the umbrella PR → `helmfile apply` → the hook re-syncs the previous version (the standard rollback path; `helm rollback` does not run Helmfile hooks).
+- **Optional instant switch**: keep each version under `releases/<version>/` in the bucket and point the CloudFront origin path at the current one; deploy and rollback become a single origin-path change.
+- **Drift**: the nightly job compares the bucket's `version.json` with the version set.
+
+### 19.6 Changeset PRs and static apps
+A changeset can swap a static app to a PR build: CI builds the nginx image from the PR's SHA and deploys it to the ephemeral cluster or the preview, like any `k8s` service. S3 is only touched by the `dev` and `prod` profiles.
 
 ---
 
