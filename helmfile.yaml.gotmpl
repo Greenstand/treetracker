@@ -1,0 +1,15 @@
+helmDefaults:
+  kubeContext: k3d-greenstand
+  wait: true
+  timeout: 180
+
+releases:
+  - name: images-api
+    namespace: images-api
+    chart: ./wrap/images-api
+    values:
+      # the local overlay names the image images-api:local
+      - images:
+          - name: images-api
+            newName: greenstand/images-api
+            newTag: "1.0.7"
