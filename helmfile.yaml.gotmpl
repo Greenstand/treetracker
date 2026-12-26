@@ -22,3 +22,21 @@ releases:
           - name: treetracker-api
             newName: greenstand/treetracker-api
             newTag: "1.34.0"
+
+  - name: bulk-pack-transformer-v2
+    namespace: bulk-pack-services
+    chart: ./wrap/bulk-pack-transformer-v2
+    values:
+      - images:
+          - name: bulk-pack-transformer-v2
+            newName: greenstand/bulk-pack-transformer-v2
+            newTag: "1.3.16"
+
+  - name: bulk-pack-processor
+    namespace: bulk-pack-services
+    chart: ./wrap/bulk-pack-processor
+    values:
+      - images:
+          - name: bulk-pack-processor
+            newName: greenstand/bulk-pack-processor
+            newTag: "1.2.14"
