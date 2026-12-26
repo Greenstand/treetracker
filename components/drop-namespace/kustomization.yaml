@@ -1,0 +1,12 @@
+# Helm creates the namespace. Out of the release, an uninstall cannot delete it.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+patches:
+  - target:
+      kind: Namespace
+    patch: |-
+      $patch: delete
+      apiVersion: v1
+      kind: Namespace
+      metadata:
+        name: any

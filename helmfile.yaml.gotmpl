@@ -1,0 +1,42 @@
+helmDefaults:
+  kubeContext: k3d-greenstand
+  wait: true
+  timeout: 180
+
+releases:
+  - name: images-api
+    namespace: images-api
+    chart: ./wrap/images-api
+    values:
+      # the local overlay names the image images-api:local
+      - images:
+          - name: images-api
+            newName: greenstand/images-api
+            newTag: "1.0.7"
+
+  - name: treetracker-api
+    namespace: treetracker-api
+    chart: ./wrap/treetracker-api
+    values:
+      - images:
+          - name: treetracker-api
+            newName: greenstand/treetracker-api
+            newTag: "1.34.0"
+
+  - name: bulk-pack-transformer-v2
+    namespace: bulk-pack-services
+    chart: ./wrap/bulk-pack-transformer-v2
+    values:
+      - images:
+          - name: bulk-pack-transformer-v2
+            newName: greenstand/bulk-pack-transformer-v2
+            newTag: "1.3.16"
+
+  - name: bulk-pack-processor
+    namespace: bulk-pack-services
+    chart: ./wrap/bulk-pack-processor
+    values:
+      - images:
+          - name: bulk-pack-processor
+            newName: greenstand/bulk-pack-processor
+            newTag: "1.2.14"
